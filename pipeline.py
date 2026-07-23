@@ -1,0 +1,660 @@
+"""ECHA C&L 同步流程與結果輸出。
+
+CLI 在 echa.py，HTTP 與 ECHA API 呼叫在 api.py。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+from collections.abc import Awaitable, Iterable, Sequence
+from pathlib import Path
+from typing import Any
+
+import tqdm
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from sqlmodel import SQLModel, Session, delete, select
+
+import api
+from models.classification_ghs_pictogram import ClassificationGHSPictogramLink
+from models.classification_hazard_statement import ClassificationHazardStatementLink
+from models.classifications import Classification
+from models.substances import Substance
+
+
+CAS_NUMBER_PATTERN = re.compile(r"^\d{2,7}-\d{2}-\d$")
+RML_ID_PATTERN = re.compile(r"^\d{3}\.\d{3}\.\d{3}$")
+DEFAULT_CATEGORY_SOURCES = ("industry",)
+EXCEL_COLUMNS = (
+    "CAS No.",
+    "物質名稱",
+    "危害聲明",
+    "危害圖示、危害警語",
+)
+
+
+def identifier_kind(value: str) -> str | None:
+    """Return "cas_number", "rml_id" or None for an ECHA substance identifier."""
+
+    if CAS_NUMBER_PATTERN.fullmatch(value):
+        return "cas_number"
+    if RML_ID_PATTERN.fullmatch(value):
+        return "rml_id"
+    return None
+
+
+def normalize_identifiers(values: Iterable[str]) -> tuple[list[str], list[str]]:
+    """Split values into recognised identifiers (deduplicated) and invalid ones."""
+
+    valid: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+
+    for value in values:
+        identifier = value.strip()
+        if not identifier or identifier in seen:
+            continue
+        seen.add(identifier)
+
+        if identifier_kind(identifier) is None:
+            invalid.append(identifier)
+        else:
+            valid.append(identifier)
+
+    return valid, invalid
+
+
+def normalize_category_sources(category_sources: Sequence[str]) -> tuple[str, ...]:
+    normalized = tuple(
+        dict.fromkeys(source.strip() for source in category_sources if source.strip())
+    )
+    if not normalized:
+        raise ValueError("category_sources must contain at least one value")
+    return normalized
+
+
+def _substance_record(substance: Substance) -> dict[str, str | None]:
+    return {
+        "rml_id": substance.rml_id,
+        "cas_number": substance.cas_number,
+        "name": substance.name,
+    }
+
+
+def find_substances(
+    identifiers: Sequence[str],
+) -> dict[str, list[dict[str, str | None]]]:
+    """Map every identifier to the substances it matches, keeping request order."""
+
+    matches: dict[str, list[dict[str, str | None]]] = {
+        identifier: [] for identifier in identifiers
+    }
+    if not identifiers:
+        return matches
+
+    cas_numbers = [i for i in identifiers if identifier_kind(i) == "cas_number"]
+    rml_ids = [i for i in identifiers if identifier_kind(i) == "rml_id"]
+
+    with Session(api.engine) as session:
+        if cas_numbers:
+            substances = session.exec(
+                select(Substance).where(Substance.cas_number.in_(cas_numbers))
+            ).all()
+            for substance in substances:
+                if substance.cas_number in matches:
+                    matches[substance.cas_number].append(_substance_record(substance))
+        if rml_ids:
+            substances = session.exec(
+                select(Substance).where(Substance.rml_id.in_(rml_ids))
+            ).all()
+            for substance in substances:
+                if substance.rml_id in matches:
+                    matches[substance.rml_id].append(_substance_record(substance))
+
+    return matches
+
+
+def _error_record(
+    *,
+    stage: str,
+    error: Exception,
+    identifier: str | None = None,
+    rml_id: str | None = None,
+    category_source: str | None = None,
+    classification_id: str | None = None,
+) -> dict[str, str]:
+    record = {
+        "stage": stage,
+        "error": f"{type(error).__name__}: {error}",
+    }
+    optional_values = {
+        "identifier": identifier,
+        "rml_id": rml_id,
+        "category_source": category_source,
+        "classification_id": classification_id,
+    }
+    record.update(
+        {
+            key: value
+            for key, value in optional_values.items()
+            if value is not None
+        }
+    )
+    return record
+
+
+def _unique(values: Iterable[str | None]) -> list[str]:
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def classification_reports(
+    session: Session,
+    *,
+    rml_id: str,
+    category_sources: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Every stored classification report for a substance, best display order first."""
+
+    reports: list[dict[str, Any]] = []
+    for category_source in category_sources:
+        classifications = session.exec(
+            select(Classification)
+            .where(
+                Classification.rml_id == rml_id,
+                Classification.category_source == category_source,
+            )
+            .order_by(
+                Classification.display_order.is_(None),
+                Classification.display_order,
+                Classification.id,
+            )
+        ).all()
+
+        for classification in classifications:
+            hazard_statement_links = session.exec(
+                select(ClassificationHazardStatementLink)
+                .where(
+                    ClassificationHazardStatementLink.classification_id
+                    == classification.id
+                )
+                .order_by(
+                    ClassificationHazardStatementLink.display_order,
+                    ClassificationHazardStatementLink.id,
+                )
+            ).all()
+            pictogram_links = session.exec(
+                select(ClassificationGHSPictogramLink).where(
+                    ClassificationGHSPictogramLink.classification_id
+                    == classification.id
+                )
+            ).all()
+
+            reports.append(
+                {
+                    "classification_id": classification.id,
+                    "category_source": category_source,
+                    "data_source": classification.data_source,
+                    "display_order": classification.display_order,
+                    "last_update_date": (
+                        classification.last_update_date.isoformat()
+                        if classification.last_update_date
+                        else None
+                    ),
+                    "notification_percentage": (
+                        classification.substance_notification_percentage
+                    ),
+                    "hazard_statement_codes": _unique(
+                        link.hazard_statement_code
+                        for link in hazard_statement_links
+                    ),
+                    "pictogram_codes": sorted(
+                        _unique(link.ghs_pictogram_code for link in pictogram_links)
+                    ),
+                    "signal_word_codes": _unique(
+                        link.signal_word_code for link in hazard_statement_links
+                    ),
+                }
+            )
+
+    return reports
+
+
+def lookup(
+    identifiers: Sequence[str],
+    *,
+    category_sources: Sequence[str] = DEFAULT_CATEGORY_SOURCES,
+) -> list[dict[str, Any]]:
+    """Read every substance and classification report already stored locally."""
+
+    normalized_identifiers, invalid = normalize_identifiers(identifiers)
+    normalized_category_sources = normalize_category_sources(category_sources)
+    substances_by_identifier = find_substances(normalized_identifiers)
+
+    results: list[dict[str, Any]] = []
+    for identifier in invalid:
+        results.append(
+            {
+                "identifier": identifier,
+                "status": "invalid",
+                "substances": [],
+            }
+        )
+
+    with Session(api.engine) as session:
+        for identifier in normalized_identifiers:
+            substances = substances_by_identifier.get(identifier, [])
+            results.append(
+                {
+                    "identifier": identifier,
+                    "status": "ok" if substances else "not_found",
+                    "substances": [
+                        {
+                            **substance,
+                            "reports": classification_reports(
+                                session,
+                                rml_id=substance["rml_id"],
+                                category_sources=normalized_category_sources,
+                            ),
+                        }
+                        for substance in substances
+                    ],
+                }
+            )
+
+    return results
+
+
+def build_excel_rows(
+    results: Sequence[dict[str, Any]],
+    *,
+    all_reports: bool = False,
+) -> list[dict[str, str]]:
+    """Build result rows; by default only the leading report of each substance."""
+
+    rows: list[dict[str, str]] = []
+    for result in results:
+        if not result["substances"]:
+            rows.append(
+                {
+                    "CAS No.": result["identifier"],
+                    "物質名稱": "",
+                    "危害聲明": "",
+                    "危害圖示、危害警語": "",
+                }
+            )
+            continue
+
+        for substance in result["substances"]:
+            reports = substance["reports"]
+            if not all_reports:
+                reports = reports[:1]
+            if not reports:
+                reports = [{"hazard_statement_codes": [], "pictogram_codes": [], "signal_word_codes": []}]
+
+            for report in reports:
+                rows.append(
+                    {
+                        "CAS No.": substance["cas_number"] or result["identifier"],
+                        "物質名稱": substance["name"],
+                        "危害聲明": "\n".join(report["hazard_statement_codes"]),
+                        "危害圖示、危害警語": "\n".join(
+                            report["pictogram_codes"] + report["signal_word_codes"]
+                        ),
+                    }
+                )
+
+    return rows
+
+
+def write_excel(rows: Sequence[dict[str, str]], output_path: str | Path) -> Path:
+    """Write and verify the requested ECHA result workbook."""
+
+    path = Path(output_path)
+    if path.suffix.lower() != ".xlsx":
+        path = path.with_suffix(".xlsx")
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "ECHA 結果"
+    worksheet.freeze_panes = "A2"
+    worksheet.auto_filter.ref = f"A1:D{max(1, len(rows) + 1)}"
+
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_font = Font(color="FFFFFF", bold=True)
+    for column_index, heading in enumerate(EXCEL_COLUMNS, start=1):
+        cell = worksheet.cell(row=1, column=column_index, value=heading)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for row_index, row in enumerate(rows, start=2):
+        max_lines = 1
+        for column_index, heading in enumerate(EXCEL_COLUMNS, start=1):
+            value = row.get(heading, "")
+            cell = worksheet.cell(
+                row=row_index,
+                column=column_index,
+                value=value,
+            )
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            max_lines = max(max_lines, value.count("\n") + 1)
+        worksheet.row_dimensions[row_index].height = min(120, 18 * max_lines)
+
+    worksheet.column_dimensions["A"].width = 16
+    worksheet.column_dimensions["B"].width = 42
+    worksheet.column_dimensions["C"].width = 24
+    worksheet.column_dimensions["D"].width = 28
+    worksheet.row_dimensions[1].height = 24
+
+    workbook.save(path)
+
+    verified_workbook = load_workbook(path, read_only=True, data_only=False)
+    verified_sheet = verified_workbook["ECHA 結果"]
+    actual_headings = tuple(
+        verified_sheet.cell(row=1, column=index).value
+        for index in range(1, len(EXCEL_COLUMNS) + 1)
+    )
+    if actual_headings != EXCEL_COLUMNS:
+        raise ValueError(
+            f"Excel header verification failed: {actual_headings!r}"
+        )
+    if verified_sheet.max_row != len(rows) + 1:
+        raise ValueError(
+            "Excel row-count verification failed: "
+            f"expected {len(rows) + 1}, got {verified_sheet.max_row}"
+        )
+    verified_workbook.close()
+
+    return path.resolve()
+
+
+def create_tables() -> None:
+    SQLModel.metadata.create_all(api.engine)
+
+
+async def update_substances(*, max_concurrency: int = 3) -> int:
+    """Refresh the local substance list from the ECHA export."""
+
+    create_tables()
+    async with api.ECHAHttpClient(max_concurrency=max_concurrency) as http:
+        await api.fetch_substances(http)
+
+    with Session(api.engine) as session:
+        return len(session.exec(select(Substance)).all())
+
+
+def _delete_classifications(session: Session, classification_ids: Sequence[str]) -> None:
+    """Remove classifications and their link rows (bulk delete skips ORM cascade)."""
+
+    if not classification_ids:
+        return
+    for statement in (
+        delete(ClassificationHazardStatementLink).where(
+            ClassificationHazardStatementLink.classification_id.in_(classification_ids)
+        ),
+        delete(ClassificationGHSPictogramLink).where(
+            ClassificationGHSPictogramLink.classification_id.in_(classification_ids)
+        ),
+        delete(Classification).where(Classification.id.in_(classification_ids)),
+    ):
+        session.exec(statement)
+
+
+def clear_classifications(
+    identifiers: Sequence[str] | None = None,
+    *,
+    category_sources: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Delete classification reports, optionally limited to substances and sources."""
+
+    create_tables()
+    summary: dict[str, Any] = {"invalid": [], "not_found": [], "deleted": 0}
+
+    statement = select(Classification)
+    if identifiers is not None:
+        normalized_identifiers, summary["invalid"] = normalize_identifiers(identifiers)
+        substances_by_identifier = find_substances(normalized_identifiers)
+        summary["not_found"] = [
+            identifier
+            for identifier in normalized_identifiers
+            if not substances_by_identifier.get(identifier)
+        ]
+        rml_ids = _unique(
+            substance["rml_id"]
+            for substances in substances_by_identifier.values()
+            for substance in substances
+        )
+        if not rml_ids:
+            return summary
+        statement = statement.where(Classification.rml_id.in_(rml_ids))
+
+    if category_sources is not None:
+        statement = statement.where(
+            Classification.category_source.in_(
+                normalize_category_sources(category_sources)
+            )
+        )
+
+    with Session(api.engine) as session:
+        classification_ids = [
+            classification.id for classification in session.exec(statement).all()
+        ]
+        _delete_classifications(session, classification_ids)
+        session.commit()
+
+    summary["deleted"] = len(classification_ids)
+    return summary
+
+
+def clear_substances() -> dict[str, int]:
+    """Delete every substance together with its classification data."""
+
+    create_tables()
+    with Session(api.engine) as session:
+        classification_ids = [
+            classification.id
+            for classification in session.exec(select(Classification)).all()
+        ]
+        _delete_classifications(session, classification_ids)
+        substance_count = len(session.exec(select(Substance)).all())
+        session.exec(delete(Substance))
+        session.commit()
+
+    return {
+        "substances_deleted": substance_count,
+        "classifications_deleted": len(classification_ids),
+    }
+
+
+async def _fetch_classification_detail(
+    stage: str,
+    classification_id: str,
+    request: Awaitable[dict],
+) -> tuple[str, str, Exception | None]:
+    """Await a detail request; the payload is already persisted by api.fetch_*."""
+
+    try:
+        await request
+    except Exception as error:
+        return stage, classification_id, error
+    return stage, classification_id, None
+
+
+async def _sync_with_http(
+    http: api.ECHAHttpClient,
+    identifiers: Iterable[str],
+    *,
+    category_sources: Sequence[str] = DEFAULT_CATEGORY_SOURCES,
+    refresh_substances_if_missing: bool = True,
+    max_reports: int | None = None,
+) -> dict[str, Any]:
+    """Synchronize ECHA C&L data for every substance matching the identifiers."""
+
+    normalized_identifiers, invalid_identifiers = normalize_identifiers(identifiers)
+    normalized_category_sources = normalize_category_sources(category_sources)
+
+    create_tables()
+    summary: dict[str, Any] = {
+        "requested": normalized_identifiers,
+        "invalid": invalid_identifiers,
+        "not_found": [],
+        "processed": [],
+        "errors": [],
+    }
+
+    substances_by_identifier = find_substances(normalized_identifiers)
+    missing_identifiers = [
+        identifier
+        for identifier in normalized_identifiers
+        if not substances_by_identifier.get(identifier)
+    ]
+
+    if missing_identifiers and refresh_substances_if_missing:
+        tqdm.tqdm.write(
+            "更新 ECHA 化學物質清單: " + ", ".join(missing_identifiers)
+        )
+        try:
+            await api.fetch_substances(http)
+        except Exception as error:
+            summary["errors"].append(
+                _error_record(stage="refresh_substances", error=error)
+            )
+        substances_by_identifier = find_substances(normalized_identifiers)
+
+    tasks = [
+        (identifier, substance)
+        for identifier in normalized_identifiers
+        for substance in substances_by_identifier.get(identifier, [])
+    ]
+    summary["not_found"] = [
+        identifier
+        for identifier in normalized_identifiers
+        if not substances_by_identifier.get(identifier)
+    ]
+
+    progress = tqdm.tqdm(
+        tasks,
+        desc=f"化學物質 0/{len(tasks)}",
+        unit="項",
+        dynamic_ncols=True,
+        position=1,
+    )
+    for task_index, (identifier, substance) in enumerate(progress, start=1):
+        rml_id = substance["rml_id"]
+        progress.set_description(f"化學物質 {task_index}/{len(tasks)}")
+        progress.set_postfix(
+            identifier=identifier,
+            rml_id=rml_id,
+            refresh=False,
+        )
+        substance_summary: dict[str, Any] = {
+            "identifier": identifier,
+            "rml_id": rml_id,
+            "cas_number": substance["cas_number"],
+            "name": substance["name"],
+            "sources": {},
+        }
+
+        for category_source in normalized_category_sources:
+            source_summary = {"classification_count": 0}
+            substance_summary["sources"][category_source] = source_summary
+            try:
+                classification_ids = await api.fetch_classifications(
+                    http,
+                    category_source,
+                    rml_id,
+                    max_reports=max_reports,
+                )
+            except Exception as error:
+                summary["errors"].append(
+                    _error_record(
+                        stage="classifications",
+                        error=error,
+                        identifier=identifier,
+                        rml_id=rml_id,
+                        category_source=category_source,
+                    )
+                )
+                continue
+
+            source_summary["classification_count"] = len(classification_ids)
+            detail_requests = [
+                _fetch_classification_detail(
+                    stage,
+                    classification_id,
+                    request,
+                )
+                for classification_id in classification_ids
+                for stage, request in (
+                    (
+                        "hazard_statements",
+                        api.fetch_substance_classification_hazard_statement_label(
+                            http,
+                            category_source,
+                            classification_id,
+                        ),
+                    ),
+                    (
+                        "ghs_pictograms",
+                        api.fetch_substance_classification_ghs_pictograms(
+                            http,
+                            category_source,
+                            classification_id,
+                        ),
+                    ),
+                )
+            ]
+            detail_progress = tqdm.tqdm(
+                total=len(detail_requests),
+                desc=f"物質資訊 {category_source}/{identifier}",
+                unit="項",
+                dynamic_ncols=True,
+                position=2,
+                leave=False,
+            )
+            for completed in asyncio.as_completed(detail_requests):
+                stage, classification_id, error = await completed
+                detail_progress.update(1)
+                detail_progress.set_postfix(
+                    id=classification_id,
+                    stage=stage,
+                    refresh=False,
+                )
+                if error is not None:
+                    summary["errors"].append(
+                        _error_record(
+                            stage=stage,
+                            error=error,
+                            identifier=identifier,
+                            rml_id=rml_id,
+                            category_source=category_source,
+                            classification_id=classification_id,
+                        )
+                    )
+            detail_progress.close()
+
+        summary["processed"].append(substance_summary)
+
+    return summary
+
+
+async def sync_classifications(
+    identifiers: Iterable[str],
+    *,
+    category_sources: Sequence[str] = DEFAULT_CATEGORY_SOURCES,
+    refresh_substances_if_missing: bool = True,
+    max_reports: int | None = None,
+    max_concurrency: int = 3,
+) -> dict[str, Any]:
+    """Synchronize ECHA C&L data with bounded asynchronous HTTP requests."""
+
+    async with api.ECHAHttpClient(max_concurrency=max_concurrency) as http:
+        return await _sync_with_http(
+            http,
+            identifiers,
+            category_sources=category_sources,
+            refresh_substances_if_missing=refresh_substances_if_missing,
+            max_reports=max_reports,
+        )

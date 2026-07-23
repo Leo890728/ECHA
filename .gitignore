@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments and local configuration
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Packaging
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Runtime data and generated exports
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+output*.xlsx
+
+# IDE and operating-system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local agent/tool state
+.agents/
+.claude/
+.codebase-memory/

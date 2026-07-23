@@ -1,0 +1,5 @@
+httpx
+tqdm
+sqlmodel
+pandas
+openpyxl
