@@ -8,6 +8,11 @@
     python echa.py classification clear --file cas_list.txt
     python echa.py show 71-43-2
     python echa.py export --file cas_list.txt --output output.xlsx
+    python echa.py gui
+
+在 Windows 主控台中，--file 與 --output 不帶路徑（或整個省略）會開啟系統
+內建的檔案選擇器；輸出被導向檔案／管線時則自動停用，不影響腳本執行。
+加上 --no-dialog 或設定 ECHA_NO_DIALOG=1 可強制關閉。
 
 substance 可簡寫成 sub，classification 可簡寫成 cls：
 
@@ -26,7 +31,19 @@ import json
 import sys
 from pathlib import Path
 
+import dialogs
 import pipeline
+import progress
+
+
+class _Ask:
+    """旗標有給但沒帶值時的哨符，代表「開檔案選擇器」。"""
+
+    def __repr__(self) -> str:  # pragma: no cover - 只在錯誤訊息中出現
+        return "<選擇檔案>"
+
+
+ASK = _Ask()
 
 
 def _read_identifier_file(source: str) -> list[str]:
@@ -44,14 +61,63 @@ def _read_identifier_file(source: str) -> list[str]:
     ]
 
 
-def _collect_identifiers(parser: argparse.ArgumentParser, args) -> list[str]:
+def _dialogs_enabled(args) -> bool:
+    return not getattr(args, "no_dialog", False) and dialogs.is_available()
+
+
+def _ask_identifier_file(parser: argparse.ArgumentParser, args) -> str:
+    """跳出 Windows 檔案選擇器挑識別碼清單；取消則沿用原本的錯誤訊息。"""
+
+    if not _dialogs_enabled(args):
+        parser.error("請直接給定識別碼或使用 --file")
+
+    selected = dialogs.ask_open_file(title="選擇識別碼清單（每行一個 CAS No. 或 RML ID）")
+    if selected is None:
+        parser.error("已取消選擇檔案")
+    return selected
+
+
+def _collect_identifiers(
+    parser: argparse.ArgumentParser,
+    args,
+    *,
+    prompt_if_empty: bool = False,
+) -> list[str]:
     identifiers = list(args.identifiers)
-    if args.file:
+    source = args.file
+
+    if source is ASK or (source is None and not identifiers and prompt_if_empty):
+        source = _ask_identifier_file(parser, args)
+
+    if source:
         try:
-            identifiers.extend(_read_identifier_file(args.file))
+            identifiers.extend(_read_identifier_file(source))
         except OSError as error:
-            parser.error(f"cannot read --file {args.file!r}: {error}")
+            parser.error(f"cannot read --file {source!r}: {error}")
     return identifiers
+
+
+def _resolve_excel_output(
+    parser: argparse.ArgumentParser,
+    args,
+    value,
+    *,
+    fallback: str = "output.xlsx",
+) -> str | None:
+    """ASK 代表要開「另存新檔」；對話框不可用時退回預設檔名。"""
+
+    if value is not ASK:
+        return value
+    if not _dialogs_enabled(args):
+        return fallback
+
+    selected = dialogs.ask_save_file(
+        title="選擇 Excel 輸出位置",
+        initial_name=fallback,
+    )
+    if selected is None:
+        parser.error("已取消選擇輸出檔案")
+    return selected
 
 
 def _add_identifier_arguments(subparser: argparse.ArgumentParser) -> None:
@@ -63,8 +129,13 @@ def _add_identifier_arguments(subparser: argparse.ArgumentParser) -> None:
     )
     subparser.add_argument(
         "--file",
+        nargs="?",
+        const=ASK,
         metavar="PATH",
-        help="每行一個識別碼的 UTF-8 文字檔；'-' 表示讀取 stdin",
+        help=(
+            "每行一個識別碼的 UTF-8 文字檔；'-' 表示讀取 stdin；"
+            "不帶路徑則開啟檔案選擇器"
+        ),
     )
     subparser.add_argument(
         "--category-source",
@@ -134,7 +205,7 @@ def _run_substance_clear(parser, args) -> int:
 
 
 def _run_classification_sync(parser, args) -> int:
-    identifiers = _collect_identifiers(parser, args)
+    identifiers = _collect_identifiers(parser, args, prompt_if_empty=True)
     if not identifiers:
         parser.error("請直接給定識別碼或使用 --file")
 
@@ -148,14 +219,14 @@ def _run_classification_sync(parser, args) -> int:
             refresh_substances_if_missing=not args.no_refresh_substances,
             max_reports=args.max_reports,
             max_concurrency=args.max_concurrency,
+            progress=progress.TqdmReporter(),
         )
     )
-    if args.output_excel:
+    output_excel = _resolve_excel_output(parser, args, args.output_excel)
+    if output_excel:
         results = pipeline.lookup(identifiers, category_sources=category_sources)
         rows = pipeline.build_excel_rows(results, all_reports=args.all_reports)
-        summary["output_excel"] = str(
-            pipeline.write_excel(rows, args.output_excel)
-        )
+        summary["output_excel"] = str(pipeline.write_excel(rows, output_excel))
     _print_json(summary)
 
     return int(
@@ -164,7 +235,11 @@ def _run_classification_sync(parser, args) -> int:
 
 
 def _run_classification_clear(parser, args) -> int:
-    identifiers = _collect_identifiers(parser, args)
+    identifiers = _collect_identifiers(
+        parser,
+        args,
+        prompt_if_empty=not args.all,
+    )
     if not identifiers and not args.all:
         parser.error("請給定識別碼、使用 --file，或加上 --all 清除全部分類")
 
@@ -177,7 +252,7 @@ def _run_classification_clear(parser, args) -> int:
 
 
 def _run_show(parser, args) -> int:
-    identifiers = _collect_identifiers(parser, args)
+    identifiers = _collect_identifiers(parser, args, prompt_if_empty=True)
     if not identifiers:
         parser.error("請直接給定識別碼或使用 --file")
 
@@ -196,10 +271,11 @@ def _run_show(parser, args) -> int:
 
 
 def _run_export(parser, args) -> int:
-    identifiers = _collect_identifiers(parser, args)
+    identifiers = _collect_identifiers(parser, args, prompt_if_empty=True)
     if not identifiers:
         parser.error("請直接給定識別碼或使用 --file")
 
+    output = _resolve_excel_output(parser, args, args.output)
     results = pipeline.lookup(
         identifiers,
         category_sources=tuple(
@@ -207,14 +283,26 @@ def _run_export(parser, args) -> int:
         ),
     )
     rows = pipeline.build_excel_rows(results, all_reports=args.all_reports)
-    _print_json({"output_excel": str(pipeline.write_excel(rows, args.output))})
+    _print_json({"output_excel": str(pipeline.write_excel(rows, output))})
     return int(any(result["status"] != "ok" for result in results))
+
+
+def _run_gui(parser, args) -> int:
+    # 延後匯入：Textual 載入約要 0.3 秒，純 CLI 用法不該付這個成本。
+    import gui
+
+    return gui.run()
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=Path(sys.executable).name if getattr(sys, "frozen", False) else "echa.py",
         description="查詢與同步 ECHA C&L inventory 的分類、危害聲明與 GHS 圖示。",
+    )
+    parser.add_argument(
+        "--no-dialog",
+        action="store_true",
+        help="不要開啟 Windows 檔案選擇器，缺少參數時直接報錯",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -281,8 +369,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     classification_sync.add_argument(
         "--output-excel",
+        nargs="?",
+        const=ASK,
         metavar="PATH",
-        help="同步完成後一併輸出 .xlsx",
+        help="同步完成後一併輸出 .xlsx；不帶路徑則開啟另存新檔對話框",
     )
     classification_sync.add_argument(
         "--all-reports",
@@ -323,9 +413,11 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument(
         "--output",
         "-o",
-        default="output.xlsx",
+        nargs="?",
+        const=ASK,
+        default=ASK,
         metavar="PATH",
-        help="輸出檔案路徑（預設：output.xlsx）",
+        help="輸出檔案路徑；未指定時開啟另存新檔對話框（預設：output.xlsx）",
     )
     export.add_argument(
         "--all-reports",
@@ -333,6 +425,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="輸出每份分類報告（預設只取每個來源的第一份）",
     )
     export.set_defaults(handler=_run_export)
+
+    gui_command = commands.add_parser(
+        "gui",
+        help="開啟全螢幕操作介面（搜尋框、檔案匯入、輸出位置、進度）",
+    )
+    gui_command.set_defaults(handler=_run_gui)
 
     return parser
 

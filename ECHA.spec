@@ -1,12 +1,21 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+# Textual 的 .tcss 樣式與 widget 都是延後載入的，靜態分析抓不到。
+textual_datas = collect_data_files('textual')
+textual_hiddenimports = (
+    collect_submodules('textual.widgets')
+    + collect_submodules('textual.app')
+)
+
 
 a = Analysis(
     ['echa.py'],
     pathex=[],
     binaries=[],
-    datas=[('database.db', '.')],
-    hiddenimports=[],
+    datas=[('database.db', '.')] + textual_datas,
+    hiddenimports=textual_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -17,7 +26,6 @@ a = Analysis(
         'matplotlib',
         'notebook',
         'psutil',
-        'pygments',
         'pytest',
         'scipy',
         'tkinter',

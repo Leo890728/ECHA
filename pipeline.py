@@ -6,17 +6,18 @@ CLI 在 echa.py，HTTP 與 ECHA API 呼叫在 api.py。
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
-from collections.abc import Awaitable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
-import tqdm
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
-from sqlmodel import SQLModel, Session, delete, select
+from sqlmodel import SQLModel, Session, delete, func, or_, select
 
 import api
+import progress as progress_module
 from models.classification_ghs_pictogram import ClassificationGHSPictogramLink
 from models.classification_hazard_statement import ClassificationHazardStatementLink
 from models.classifications import Classification
@@ -113,6 +114,78 @@ def find_substances(
                     matches[substance.rml_id].append(_substance_record(substance))
 
     return matches
+
+
+def _substance_search_filter(statement, term: str):
+    """把搜尋字串套成 name / CAS / EC / RML 的模糊比對。"""
+
+    if not term:
+        return statement
+    pattern = f"%{term}%"
+    return statement.where(
+        or_(
+            Substance.name.ilike(pattern),
+            Substance.cas_number.ilike(pattern),
+            Substance.ec_number.ilike(pattern),
+            Substance.rml_id.ilike(pattern),
+        )
+    )
+
+
+def count_substances(query: str = "") -> int:
+    """符合搜尋條件的物質筆數；空字串代表全部。"""
+
+    with Session(api.engine) as session:
+        statement = _substance_search_filter(
+            select(func.count()).select_from(Substance), query.strip()
+        )
+        return session.exec(statement).one()
+
+
+def search_substances(
+    query: str = "",
+    *,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[dict[str, Any]]:
+    """以名稱、CAS No.、EC No. 或 RML ID 的片段搜尋本地物質清單。
+
+    每筆附上已存的分類報告數，讓呼叫端能看出哪些還沒同步過。
+    """
+
+    term = query.strip()
+    with Session(api.engine) as session:
+        statement = _substance_search_filter(select(Substance), term)
+        statement = statement.order_by(Substance.name, Substance.rml_id)
+        if offset:
+            statement = statement.offset(offset)
+        if limit is not None:
+            statement = statement.limit(limit)
+        substances = session.exec(statement).all()
+
+        counts: dict[str, int] = {}
+        if substances:
+            rows = session.exec(
+                select(Classification.rml_id, func.count(Classification.id))
+                .where(
+                    Classification.rml_id.in_(
+                        [substance.rml_id for substance in substances]
+                    )
+                )
+                .group_by(Classification.rml_id)
+            ).all()
+            counts = {rml_id: total for rml_id, total in rows}
+
+    return [
+        {
+            "rml_id": substance.rml_id,
+            "cas_number": substance.cas_number,
+            "ec_number": substance.ec_number,
+            "name": substance.name,
+            "classification_count": counts.get(substance.rml_id, 0),
+        }
+        for substance in substances
+    ]
 
 
 def _error_record(
@@ -218,6 +291,21 @@ def classification_reports(
             )
 
     return reports
+
+
+def substance_reports(
+    rml_id: str,
+    *,
+    category_sources: Sequence[str] = DEFAULT_CATEGORY_SOURCES,
+) -> list[dict[str, Any]]:
+    """單一物質已存的分類報告；供逐筆顯示用，比整個 lookup 便宜。"""
+
+    with Session(api.engine) as session:
+        return classification_reports(
+            session,
+            rml_id=rml_id,
+            category_sources=normalize_category_sources(category_sources),
+        )
 
 
 def lookup(
@@ -489,9 +577,16 @@ async def _sync_with_http(
     category_sources: Sequence[str] = DEFAULT_CATEGORY_SOURCES,
     refresh_substances_if_missing: bool = True,
     max_reports: int | None = None,
+    progress: progress_module.ProgressReporter | None = None,
+    on_substance: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
-    """Synchronize ECHA C&L data for every substance matching the identifiers."""
+    """Synchronize ECHA C&L data for every substance matching the identifiers.
 
+    on_substance 會在每個物質抓完後立刻被呼叫（傳入該物質的 summary），
+    讓呼叫端可以邊抓邊顯示；回傳 awaitable 的話會被 await。
+    """
+
+    reporter = progress or progress_module.NullReporter()
     normalized_identifiers, invalid_identifiers = normalize_identifiers(identifiers)
     normalized_category_sources = normalize_category_sources(category_sources)
 
@@ -512,7 +607,7 @@ async def _sync_with_http(
     ]
 
     if missing_identifiers and refresh_substances_if_missing:
-        tqdm.tqdm.write(
+        reporter.message(
             "更新 ECHA 化學物質清單: " + ", ".join(missing_identifiers)
         )
         try:
@@ -534,21 +629,14 @@ async def _sync_with_http(
         if not substances_by_identifier.get(identifier)
     ]
 
-    progress = tqdm.tqdm(
-        tasks,
-        desc=f"化學物質 0/{len(tasks)}",
-        unit="項",
-        dynamic_ncols=True,
-        position=1,
+    reporter.open(
+        "substances",
+        description=f"化學物質 0/{len(tasks)}",
+        total=len(tasks),
     )
-    for task_index, (identifier, substance) in enumerate(progress, start=1):
+    for task_index, (identifier, substance) in enumerate(tasks, start=1):
         rml_id = substance["rml_id"]
-        progress.set_description(f"化學物質 {task_index}/{len(tasks)}")
-        progress.set_postfix(
-            identifier=identifier,
-            rml_id=rml_id,
-            refresh=False,
-        )
+        reporter.update("substances", detail=f"{identifier} {rml_id}")
         substance_summary: dict[str, Any] = {
             "identifier": identifier,
             "rml_id": rml_id,
@@ -606,21 +694,17 @@ async def _sync_with_http(
                     ),
                 )
             ]
-            detail_progress = tqdm.tqdm(
+            reporter.open(
+                "details",
+                description=f"物質資訊 {category_source}/{identifier}",
                 total=len(detail_requests),
-                desc=f"物質資訊 {category_source}/{identifier}",
-                unit="項",
-                dynamic_ncols=True,
-                position=2,
-                leave=False,
             )
             for completed in asyncio.as_completed(detail_requests):
                 stage, classification_id, error = await completed
-                detail_progress.update(1)
-                detail_progress.set_postfix(
-                    id=classification_id,
-                    stage=stage,
-                    refresh=False,
+                reporter.update(
+                    "details",
+                    advance=1,
+                    detail=f"{classification_id} {stage}",
                 )
                 if error is not None:
                     summary["errors"].append(
@@ -633,10 +717,20 @@ async def _sync_with_http(
                             classification_id=classification_id,
                         )
                     )
-            detail_progress.close()
+            reporter.close("details")
 
         summary["processed"].append(substance_summary)
+        if on_substance is not None:
+            outcome = on_substance(substance_summary)
+            if inspect.isawaitable(outcome):
+                await outcome
+        reporter.update(
+            "substances",
+            advance=1,
+            description=f"化學物質 {task_index}/{len(tasks)}",
+        )
 
+    reporter.close("substances")
     return summary
 
 
@@ -647,6 +741,8 @@ async def sync_classifications(
     refresh_substances_if_missing: bool = True,
     max_reports: int | None = None,
     max_concurrency: int = 3,
+    progress: progress_module.ProgressReporter | None = None,
+    on_substance: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """Synchronize ECHA C&L data with bounded asynchronous HTTP requests."""
 
@@ -657,4 +753,6 @@ async def sync_classifications(
             category_sources=category_sources,
             refresh_substances_if_missing=refresh_substances_if_missing,
             max_reports=max_reports,
+            progress=progress,
+            on_substance=on_substance,
         )
