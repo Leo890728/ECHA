@@ -13,6 +13,15 @@ textual_hiddenimports = (
     + collect_submodules('textual.app')
 )
 
+# GUI 的 GHS 圖示與結構圖：textual-image 依終端機挑 Sixel / TGP / 半格字元的
+# renderable，執行時才決定，一樣要全收；resvg-py 把 SVG 圖示轉成 PNG。
+gui_datas = textual_datas + collect_data_files('textual_image')
+gui_hiddenimports = (
+    textual_hiddenimports
+    + collect_submodules('textual_image')
+    + ['resvg_py', 'PIL.Image', 'PIL.ImageDraw']
+)
+
 common_excludes = [
     'IPython',
     'jupyter_client',
@@ -66,4 +75,4 @@ def build(script, name, datas, hiddenimports, excludes):
 
 
 cli_exe = build('echa.py', 'ECHA-CLI', [], [], ['textual', 'rich'])
-gui_exe = build('gui.py', 'ECHA-GUI', textual_datas, textual_hiddenimports, [])
+gui_exe = build('gui.py', 'ECHA-GUI', gui_datas, gui_hiddenimports, [])

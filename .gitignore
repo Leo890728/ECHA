@@ -42,9 +42,9 @@ Desktop.ini
 .claude/
 .codebase-memory/
 
-# 使用者設定（gui_v2 的 F2 設定）
+# 使用者設定（GUI 的 F2 設定）
 settings.json
 
-# gui_v2 的記錄檔
+# GUI 的記錄檔
 echa.log
 echa.log.1

@@ -4,3 +4,6 @@ sqlmodel
 pandas
 openpyxl
 textual
+textual-image
+resvg-py
+pillow
