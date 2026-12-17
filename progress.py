@@ -61,9 +61,13 @@ class TqdmReporter:
 
     #: key 對應 tqdm 的 position 與是否在結束後留下痕跡
     _LAYOUT = {
+        "search": (1, True),
         "substances": (1, True),
         "details": (2, False),
+        "rows": (2, False),
     }
+    #: 沒有可數的進度（下載、解析檔案），CLI 不畫進度條。
+    _SILENT = {"download", "parse", "commit"}
 
     def __init__(self) -> None:
         import tqdm
@@ -76,6 +80,8 @@ class TqdmReporter:
 
     def open(self, key: str, *, description: str, total: int) -> None:
         self.close(key)
+        if key in self._SILENT:
+            return
         position, leave = self._LAYOUT.get(key, (None, True))
         self._bars[key] = self._tqdm.tqdm(
             total=total,

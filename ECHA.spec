@@ -1,4 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
+#
+# 產出兩個獨立執行檔，共用同一個 %LOCALAPPDATA%\ECHA\database.db：
+#   dist\ECHA-CLI.exe —— 命令列（echa.py），不含 Textual
+#   dist\ECHA-GUI.exe —— 全螢幕介面（gui.py），雙擊即開
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
@@ -9,50 +13,57 @@ textual_hiddenimports = (
     + collect_submodules('textual.app')
 )
 
+common_excludes = [
+    'IPython',
+    'jupyter_client',
+    'jupyter_core',
+    'matplotlib',
+    'notebook',
+    'psutil',
+    'pytest',
+    'scipy',
+    'tkinter',
+    'zmq',
+]
 
-a = Analysis(
-    ['echa.py'],
-    pathex=[],
-    binaries=[],
-    datas=[('database.db', '.')] + textual_datas,
-    hiddenimports=textual_hiddenimports,
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[
-        'IPython',
-        'jupyter_client',
-        'jupyter_core',
-        'matplotlib',
-        'notebook',
-        'psutil',
-        'pytest',
-        'scipy',
-        'tkinter',
-        'zmq',
-    ],
-    noarchive=False,
-    optimize=0,
-)
-pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name='ECHA',
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
+def build(script, name, datas, hiddenimports, excludes):
+    a = Analysis(
+        [script],
+        pathex=[],
+        binaries=[],
+        datas=[('database.db', '.')] + datas,
+        hiddenimports=hiddenimports,
+        hookspath=[],
+        hooksconfig={},
+        runtime_hooks=[],
+        excludes=common_excludes + excludes,
+        noarchive=False,
+        optimize=0,
+    )
+    pyz = PYZ(a.pure)
+    return EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name=name,
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        # Textual 介面畫在主控台裡，GUI 版也必須保留主控台視窗。
+        console=True,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )
+
+
+cli_exe = build('echa.py', 'ECHA-CLI', [], [], ['textual', 'rich'])
+gui_exe = build('gui.py', 'ECHA-GUI', textual_datas, textual_hiddenimports, [])

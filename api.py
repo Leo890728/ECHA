@@ -1,4 +1,7 @@
 import asyncio
+import base64
+import urllib.parse
+import binascii
 import io
 import os
 import random
@@ -14,6 +17,8 @@ import httpx
 import pandas as pd
 import tqdm
 
+import progress as progress_module
+
 from sqlmodel import Session, select, create_engine
 
 from models.classification_ghs_pictogram import ClassificationGHSPictogramLink
@@ -23,11 +28,14 @@ from models.classification_hazard_statement import (
 from models.classifications import Classification
 from models.ghs_pictogram import GHSPictogram
 from models.hazard_statements import HazardStatement
+from models.substance_identities import SubstanceIdentity
 from models.substances import Substance
 
 
 ECHA_BASE_URL = "https://chem.echa.europa.eu/"
 ECHA_BASE_API_URL = "https://chem.echa.europa.eu/api-cnl-inventory/"
+SUBSTANCE_SEARCH_URL = "https://chem.echa.europa.eu/api-substance/v1/substance"
+SUBSTANCE_DETAIL_URL = "https://chem.echa.europa.eu/api-substance/v1/substance/"
 SUBSTANCE_FILE_URL = "https://chem.echa.europa.eu/api-substance/v1/substance/generated-export?listParticipation=REACH%20REGISTERED"
 
 
@@ -190,32 +198,33 @@ class ECHAHttpClient:
 
 
 # 物質清單
-async def fetch_substances(http: ECHAHttpClient) -> None:
+async def fetch_substances(http: ECHAHttpClient, progress=None) -> None:
+    """下載 ECHA 的物質清單 Excel 並寫入 Substances。
+
+    progress 是 progress.ProgressReporter；依序回報 download → parse → rows 三段，
+    沒給就用 tqdm（CLI 只顯示 rows 那一條）。
+    """
+
+    reporter = progress or progress_module.TqdmReporter()
+    reporter.open("download", description="下載 ECHA 物質清單", total=0)
     response = await http.get(SUBSTANCE_FILE_URL)
+    reporter.close("download")
     if response.status_code == 200:
+        reporter.open("parse", description="讀取 Excel", total=0)
         df = pd.read_excel(io.BytesIO(response.content))
+        reporter.close("parse")
         with Session(engine) as session:
             substances_by_rml_id = {
                 substance.rml_id: substance
                 for substance in session.exec(select(Substance)).all()
             }
-            progress = tqdm.tqdm(
-                df.iterrows(),
-                total=len(df),
-                desc="匯入化學物質編號",
-                unit="項",
-                dynamic_ncols=True,
-                position=2,
-                leave=False,
-            )
-            for _, row in progress:
+            reporter.open("rows", description="匯入化學物質編號", total=len(df))
+            for _, row in df.iterrows():
                 substance_url = row["Link to substance's overview page"]
                 echa_number = substance_url.removeprefix(ECHA_BASE_URL).removesuffix("/overview")
-                progress.set_postfix(rml_id=echa_number, refresh=False)
+                reporter.update("rows", advance=1, detail=echa_number)
                 if not re.match(r"^\d{3}\.\d{3}\.\d{3}$", echa_number):
-                    tqdm.tqdm.write(
-                        f"跳過無效 ECHA 編號: {substance_url}"
-                    )
+                    reporter.message(f"跳過無效 ECHA 編號: {substance_url}")
                     continue  # 跳過不符合 ECHA 編號格式的資料
                 ec_number = (
                     None
@@ -239,9 +248,132 @@ async def fetch_substances(http: ECHAHttpClient) -> None:
                 substance.cas_number = cas_number
                 substance.name = str(row["Name"])
                 session.add(substance)
+            reporter.close("rows")
+            reporter.open("commit", description="寫入資料庫", total=0)
             session.commit()
+            reporter.close("commit")
     else:
         response.raise_for_status()
+
+def _decode_image(encoded: str | None) -> bytes | None:
+    if not encoded:
+        return None
+    try:
+        return base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+def _matches_identifier(item: dict, identifier: str) -> bool:
+    if item.get("rmlId") == identifier:
+        return True
+    cas_numbers = [item.get("rmlCas"), *(item.get("casNumber") or [])]
+    return identifier in cas_numbers
+
+
+# ECHA CHEM 的物質搜尋（與網站搜尋框同一支 API，涵蓋未 REACH 註冊的物質）
+async def query_substances(
+    http: ECHAHttpClient,
+    search_text: str,
+    *,
+    page_index: int = 1,
+    page_size: int = 50,
+) -> tuple[int, list[dict]]:
+    """回傳 (總筆數, 這一頁的 substanceIndex 列表)；不寫資料庫。page_index 從 1 起算。"""
+
+    query = urllib.parse.urlencode(
+        {"pageIndex": page_index, "pageSize": page_size, "searchText": search_text}
+    )
+    http_response = await http.get(f"{SUBSTANCE_SEARCH_URL}?{query}")
+    http_response.raise_for_status()
+    data = http_response.json()
+    items = [
+        entry.get("substanceIndex") or {}
+        for entry in data.get("items", [])
+    ]
+    total = (data.get("state") or {}).get("totalItems")
+    return (total if isinstance(total, int) else len(items)), items
+
+
+def save_search_items(items: list[dict]) -> list[str]:
+    """把搜尋結果寫進 Substances（已存在就更新），回傳依原順序的 RML ID。"""
+
+    rml_ids: list[str] = []
+    with Session(engine) as session:
+        for item in items:
+            rml_id = item.get("rmlId")
+            if not rml_id or not re.match(r"^\d{3}\.\d{3}\.\d{3}$", rml_id):
+                continue
+            if rml_id in rml_ids:
+                continue
+            substance = session.get(Substance, rml_id) or Substance(
+                rml_id=rml_id,
+                name=item.get("rmlName") or rml_id,
+            )
+            substance.name = item.get("rmlName") or substance.name
+            cas = item.get("rmlCas")
+            ec = item.get("rmlEc")
+            substance.cas_number = None if cas in (None, "", "-") else cas
+            substance.ec_number = None if ec in (None, "", "-") else ec
+            session.add(substance)
+            rml_ids.append(rml_id)
+        session.commit()
+    return rml_ids
+
+
+def _matches_identifier(item: dict, identifier: str) -> bool:
+    if item.get("rmlId") == identifier:
+        return True
+    cas_numbers = [item.get("rmlCas"), *(item.get("casNumber") or [])]
+    return identifier in cas_numbers
+
+
+async def search_substance(
+    http: ECHAHttpClient,
+    identifier: str,
+    *,
+    page_size: int = 50,
+) -> list[str]:
+    """以 CAS No. 或 RML ID 找物質，只把完全相符的寫進 Substances。
+
+    fetch_substances 下載的整份清單只有 REACH 註冊物質；只出現在
+    C&L Inventory 的物質（例如 Carbachol 100.000.117）要靠這個逐筆補。
+    ECHA 的搜尋是模糊比對（搜 51-83-2 也會回 651-83-2），所以只留完全相符的。
+    """
+
+    _total, items = await query_substances(http, identifier, page_size=page_size)
+    return save_search_items(
+        [item for item in items if _matches_identifier(item, identifier)]
+    )
+
+
+# 物質識別資訊與結構圖（ECHA CHEM 物質頁的 Identity 區塊）
+async def fetch_substance_identity(
+    http: ECHAHttpClient,
+    rml_id: str,
+) -> SubstanceIdentity:
+    http_response = await http.get(f"{SUBSTANCE_DETAIL_URL}{rml_id}")
+    http_response.raise_for_status()
+    data = http_response.json()
+
+    with Session(engine) as session:
+        identity = session.get(SubstanceIdentity, rml_id) or SubstanceIdentity(
+            rml_id=rml_id,
+            fetched_at=datetime.now(timezone.utc),
+        )
+        identity.description = data.get("rmlDescription")
+        identity.molecular_formula = data.get("rmlMolFormula")
+        identity.iupac_name = data.get("rmlIupac")
+        identity.inchi = data.get("rmlInchi")
+        identity.smiles = data.get("rmlSmiles")
+        identity.structure_image = _decode_image(data.get("img64"))
+        identity.fetched_at = datetime.now(timezone.utc)
+        session.add(identity)
+        session.commit()
+        session.refresh(identity)
+        session.expunge(identity)
+        return identity
+
 
 # 物質分類資訊報告
 async def fetch_classifications(
@@ -295,6 +427,10 @@ async def fetch_classifications(
                     source=item.get("dataSource") or "-",
                     refresh=False,
                 )
+                # harmonized（CLP Annex VI 調和分類）沒有 lastUpdateDate、通報占比與
+                # Annex I 旗標，改用生效日；後兩者欄位是 NOT NULL，填 0 / False，
+                # 顯示端看 category_source 決定不顯示占比。
+                update_date = item.get("lastUpdateDate") or item.get("effectiveDate")
                 classification = Classification(
                     id=item["classificationId"],
                     rml_id=item["rmlId"],
@@ -302,14 +438,18 @@ async def fetch_classifications(
                     data_source=item.get("dataSource"),
                     display_order=item.get("displayOrder"),
                     last_update_date=pd.to_datetime(
-                        item.get("lastUpdateDate"),
+                        update_date,
                         format="%d-%m-%Y",
                     ).date()
-                    if item.get("lastUpdateDate")
+                    if update_date
                     else None,
-                    is_prominent_flag=item.get("isProminentFlag"),
-                    clp_annex_i_compliance_flag=item.get("clpAnnexIComplianceFlag"),
-                    substance_notification_percentage=item.get("substanceNotificationPercentage")
+                    is_prominent_flag=bool(item.get("isProminentFlag")),
+                    clp_annex_i_compliance_flag=bool(
+                        item.get("clpAnnexIComplianceFlag")
+                    ),
+                    substance_notification_percentage=(
+                        item.get("substanceNotificationPercentage") or 0.0
+                    ),
                 )
                 session.add(classification)
             session.commit()

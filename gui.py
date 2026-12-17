@@ -1,10 +1,10 @@
-"""ECHA C&L Inventory 的 Textual 介面（`echa.py gui`）。
+"""ECHA C&L Inventory 的 Textual 介面（`python gui.py`，打包成 ECHA-GUI.exe）。
 
 分成兩個分頁：
 
 * 分類查詢 —— 主流程。貼上或匯入一批識別碼，按「抓取分類」一次取得結果
-  （本地有就直接用，缺的才向 ECHA 要），確認後匯出 Excel。
-* 物質清單 —— 瀏覽與維護。分頁瀏覽並搜尋本地資料庫裡的物質，單獨抓取某一筆
+  （本機有就直接用，缺的才向 ECHA 要），確認後匯出 Excel。
+* 物質清單 —— 瀏覽與維護。分頁瀏覽並搜尋本機資料庫裡的物質，單獨抓取某一筆
   的分類，以及物質清單本身的更新與清空。
 
 兩個分頁各有一條進度條，TextualReporter 用 scope 區分要更新哪一條。
@@ -250,7 +250,7 @@ class ECHAApp(App):
                         yield Button("匯出 Excel (F7)", id="export", variant="success")
                     with Horizontal(classes="options"):
                         yield Checkbox(
-                            "全部重抓（不勾選時只向 ECHA 補本地缺少的）",
+                            "全部重抓（不勾選時只向 ECHA 補本機缺少的）",
                             id="refetch",
                         )
                 with Horizontal(classes="section-header"):
@@ -307,7 +307,7 @@ class ECHAApp(App):
         )
         self.query_one("#fetch-one", Button).disabled = True
         self.log_line(
-            "[dim]輸入或匯入識別碼後按「抓取分類」，本地已有的直接用，"
+            "[dim]輸入或匯入識別碼後按「抓取分類」，本機已有的直接用，"
             "缺的會向 ECHA 取得。[/dim]"
         )
         self._reload_substances()
@@ -498,7 +498,7 @@ class ECHAApp(App):
 
     @staticmethod
     def _missing_identifiers(results) -> list[str]:
-        """挑出本地還沒有分類資料的識別碼；格式錯誤的不用白跑一趟。"""
+        """挑出本機還沒有分類資料的識別碼；格式錯誤的不用白跑一趟。"""
 
         missing = []
         for result in results:
@@ -524,7 +524,7 @@ class ECHAApp(App):
             targets = identifiers if refetch else self._missing_identifiers(results)
             pending = set(targets)
 
-            # 本地已經有資料的先上畫面，剩下的邊抓邊補。
+            # 本機已經有資料的先上畫面，剩下的邊抓邊補。
             rows = sum(
                 self._add_result(result)
                 for result in results
@@ -550,7 +550,7 @@ class ECHAApp(App):
                 )
             else:
                 self.log_line(
-                    "[dim]全部都有本地資料，直接顯示"
+                    "[dim]全部都有本機資料，直接顯示"
                     "（要重抓請勾選「重新向 ECHA 抓取」）[/dim]"
                 )
 
@@ -635,7 +635,7 @@ class ECHAApp(App):
 
     @work(group="substance-detail", exclusive=True)
     async def _load_classifications(self, rml_id: str) -> None:
-        """列出該物質的分類報告（純讀本地資料庫，不連網）。"""
+        """列出該物質的分類報告（純讀本機資料庫，不連網）。"""
 
         try:
             results = await self._lookup([rml_id])
@@ -790,3 +790,7 @@ def run() -> int:
     pipeline.create_tables()
     ECHAApp().run()
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

@@ -8,7 +8,8 @@
     python echa.py classification clear --file cas_list.txt
     python echa.py show 71-43-2
     python echa.py export --file cas_list.txt --output output.xlsx
-    python echa.py gui
+
+全螢幕介面是獨立的程式：`python gui.py`（打包成 ECHA-GUI.exe）。
 
 在 Windows 主控台中，--file 與 --output 不帶路徑（或整個省略）會開啟系統
 內建的檔案選擇器；輸出被導向檔案／管線時則自動停用，不影響腳本執行。
@@ -158,7 +159,7 @@ def _format_reports(results) -> str:
             lines.append(f"{identifier}: 識別碼格式無法辨識")
             continue
         if result["status"] == "not_found":
-            lines.append(f"{identifier}: 本地資料庫查無此物質")
+            lines.append(f"{identifier}: 本機資料庫查無此物質")
             continue
 
         for substance in result["substances"]:
@@ -287,13 +288,6 @@ def _run_export(parser, args) -> int:
     return int(any(result["status"] != "ok" for result in results))
 
 
-def _run_gui(parser, args) -> int:
-    # 延後匯入：Textual 載入約要 0.3 秒，純 CLI 用法不該付這個成本。
-    import gui
-
-    return gui.run()
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=Path(sys.executable).name if getattr(sys, "frozen", False) else "echa.py",
@@ -318,7 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     substance_update = substance_commands.add_parser(
         "update",
-        help="從 ECHA 下載並更新本地物質清單",
+        help="從 ECHA 下載並更新本機物質清單",
     )
     substance_update.add_argument(
         "--max-concurrency",
@@ -358,7 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     classification_sync.add_argument(
         "--no-refresh-substances",
         action="store_true",
-        help="識別碼在本地查無資料時，不重新下載 ECHA 物質清單",
+        help="識別碼在本機查無資料時，不重新下載 ECHA 物質清單",
     )
     classification_sync.add_argument(
         "--max-reports",
@@ -390,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     classification_clear = classification_commands.add_parser(
         "clear",
-        help="刪除本地分類報告",
+        help="刪除本機分類報告",
     )
     _add_identifier_arguments(classification_clear)
     classification_clear.add_argument(
@@ -408,7 +402,7 @@ def build_parser() -> argparse.ArgumentParser:
     show.add_argument("--json", action="store_true", help="以 JSON 輸出")
     show.set_defaults(handler=_run_show)
 
-    export = commands.add_parser("export", help="將本地查詢結果輸出成 .xlsx")
+    export = commands.add_parser("export", help="將本機查詢結果輸出成 .xlsx")
     _add_identifier_arguments(export)
     export.add_argument(
         "--output",
@@ -425,12 +419,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="輸出每份分類報告（預設只取每個來源的第一份）",
     )
     export.set_defaults(handler=_run_export)
-
-    gui_command = commands.add_parser(
-        "gui",
-        help="開啟全螢幕操作介面（搜尋框、檔案匯入、輸出位置、進度）",
-    )
-    gui_command.set_defaults(handler=_run_gui)
 
     return parser
 
