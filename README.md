@@ -2,9 +2,11 @@
 
 查詢與同步 ECHA C&L Inventory 的物質分類、危害聲明及 GHS 圖示，並可匯出 Excel。
 
+![ECHA GUI：物質清單、Identity 與分類報告、危害卡片](docs/images/gui-main.png)
+
 ## Windows 執行檔
 
-分成兩個獨立的單檔執行檔，可從 GitHub Releases 下載：
+分成兩個獨立的單檔執行檔，可從 [GitHub Releases](https://github.com/Leo890728/ECHA/releases/latest) 下載：
 
 | 執行檔 | 用途 |
 | --- | --- |
@@ -36,7 +38,7 @@ ECHA-CLI.exe export 71-43-2 --output output.xlsx
 ECHA-GUI.exe
 ```
 
-版面仿 ECHA CHEM 的物質頁，分成三欄：
+版面仿 ECHA CHEM 的物質頁，分成三欄（截圖見本頁最上方）：
 
 - **左欄** —— 兩個分頁
   - **物質清單**：分頁瀏覽本機資料庫的物質，打字即時搜尋名稱、CAS No.、EC No.
@@ -50,6 +52,8 @@ ECHA-GUI.exe
   「＋ 加入暫存」／「－ 移出暫存」。
 - **右欄危害卡片** —— 目前選的那份報告的警示語、結構圖、GHS 圖示與危害聲明。
 
+![暫存清單：篩選、匯入、匯出 Excel](docs/images/gui-staged.png)
+
 選到本機沒有分類報告的物質會自動向 ECHA 抓取；要重抓按 `F6`。報告的摘要
 一次全抓，危害聲明與 GHS 圖示等細節在切換到那份報告時才補抓。
 
@@ -62,6 +66,8 @@ ECHA-GUI.exe
 | `F8` | 記錄（只看警告與錯誤、複製或重新匯入有問題的識別碼） |
 | `Ctrl+P` | 選單（也可點左上角 ☰）：更新物質清單、清空物質清單… |
 | `Ctrl+Q` | 離開 |
+
+![左上角選單（Ctrl+P）：更新物質清單，說明附本機筆數與更新時間](docs/images/gui-menu.png)
 
 危害聲明預設顯示繁體中文（依《危害性化學品標示及通識規則》附表一，環境危害
 等附表未收錄的代碼依 GHS 對照表；EUH 系列沒有中文，顯示英文），可在 `F2` 改成
