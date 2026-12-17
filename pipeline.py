@@ -31,6 +31,9 @@ from models.substances import Substance
 CAS_NUMBER_PATTERN = re.compile(r"^\d{2,7}-\d{2}-\d$")
 RML_ID_PATTERN = re.compile(r"^\d{3}\.\d{3}\.\d{3}$")
 DEFAULT_CATEGORY_SOURCES = ("industry",)
+#: 向 ECHA 搜尋本機沒有的識別碼時回報的訊息開頭，後面接逗號分隔的識別碼。
+#: GUI 靠它把這則訊息改成筆數＋明細。
+SEARCH_MISSING_PREFIX = "向 ECHA 搜尋本機沒有的物質: "
 EXCEL_COLUMNS = (
     "CAS No.",
     "物質名稱",
@@ -798,7 +801,7 @@ async def _sync_with_http(
         # 本機清單只有 REACH 註冊物質；缺的逐筆用 ECHA 搜尋補，
         # 比重抓整份清單快，也找得到只在 C&L Inventory 的物質。
         reporter.message(
-            "向 ECHA 搜尋本機沒有的物質: " + ", ".join(missing_identifiers)
+            SEARCH_MISSING_PREFIX + ", ".join(missing_identifiers)
         )
         reporter.open(
             "search",

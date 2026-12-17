@@ -18,6 +18,7 @@ import math
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
@@ -272,6 +273,18 @@ class _NullStream:
 
     def isatty(self) -> bool:
         return False
+
+
+@contextmanager
+def muted_output():
+    """暫時吃掉 stdout / stderr（api 內部的 tqdm 會蓋掉畫面），結束後一定還原。"""
+
+    stdout, stderr = sys.stdout, sys.stderr
+    sys.stdout = sys.stderr = _NullStream()
+    try:
+        yield
+    finally:
+        sys.stdout, sys.stderr = stdout, stderr
 
 
 class TextualReporter:
@@ -536,9 +549,6 @@ LOG_LEVELS = {
     "warning": ("⚠", "yellow"),
     "error": ("✗", "red"),
 }
-
-#: pipeline 會把本機沒有的識別碼整串列在訊息裡；GUI 改成筆數，清單放到明細。
-_PIPELINE_SEARCH_PREFIX = "向 ECHA 搜尋本機沒有的物質: "
 
 #: 記錄畫面每筆最多列出的明細行數。
 LOG_DETAIL_LIMIT = 200
@@ -1179,10 +1189,12 @@ class ECHAApp(App):
     def log_line(self, text: str) -> None:
         """pipeline 進度回報的訊息（純文字）。"""
 
-        if text.startswith(_PIPELINE_SEARCH_PREFIX):
+        # pipeline 會把本機沒有的識別碼整串列在訊息裡；改成筆數，清單放到明細。
+        prefix = pipeline.SEARCH_MISSING_PREFIX
+        if text.startswith(prefix):
             identifiers = [
                 part.strip()
-                for part in text[len(_PIPELINE_SEARCH_PREFIX):].split(",")
+                for part in text[len(prefix):].split(",")
                 if part.strip()
             ]
             self.log_event(
@@ -1202,6 +1214,30 @@ class ECHAApp(App):
         if isinstance(self.screen, LogScreen):
             self.screen.add(entry)
         self._refresh_status()
+
+    def _refuse_if_busy(self) -> bool:
+        """有抓取工作在跑就提示並回傳 True；同時只跑一件工作。"""
+
+        if self._busy:
+            self.notify("還有抓取工作在進行，請稍候", severity="warning")
+        return self._busy
+
+    def _save_settings(self, failure: str = "儲存設定失敗") -> None:
+        """把目前的設定寫回 settings.json；寫不進去只記錄，不中斷。"""
+
+        try:
+            app_settings.save(self._settings)
+        except OSError as error:
+            self.log_event(f"{failure}：{describe_error(error)}", "error")
+
+    def _report_failure(
+        self, action: str, error: BaseException, *, title: str | None = None
+    ) -> None:
+        """整件工作失敗：記錄「{action}失敗：原因」並跳出錯誤通知。"""
+
+        message = describe_error(error)
+        self.log_event(f"{action}失敗：{message}", "error")
+        self.notify(message, severity="error", title=title or f"{action}失敗")
 
     def _refresh_status(self) -> None:
         self.query_one(StatusBar).show(
@@ -1401,10 +1437,7 @@ class ECHAApp(App):
             if values is None:
                 return
             self._settings = values
-            try:
-                app_settings.save(values)
-            except OSError as error:
-                self.log_event(f"儲存設定失敗：{describe_error(error)}", "error")
+            self._save_settings()
             report, content, loading = self._shown_report
             self.run_worker(
                 self._show_report(report, content, loading=loading),
@@ -1429,19 +1462,17 @@ class ECHAApp(App):
             await self._show_report(report, None, loading=True)
             statements = self.query_one("#hazard-statements")
             statements.loading = True
-            stdout, stderr = sys.stdout, sys.stderr
-            sys.stdout = sys.stderr = _NullStream()
             try:
-                await pipeline.fetch_report_details(
-                    report["category_source"], classification_id
-                )
+                with muted_output():
+                    await pipeline.fetch_report_details(
+                        report["category_source"], classification_id
+                    )
             except Exception as error:
                 self.log_event(f"取得分類報告細節失敗：{describe_error(error)}", "error")
                 if classification_id == self._selected_report_id:
                     await self._show_report(report, None)
                 return
             finally:
-                sys.stdout, sys.stderr = stdout, stderr
                 statements.loading = self._selected_rml_id in self._fetching
             report["details_pending"] = False
 
@@ -1519,12 +1550,10 @@ class ECHAApp(App):
 
         structure = self.query_one("#structure")
         structure.loading = True
-        stdout, stderr = sys.stdout, sys.stderr
-        sys.stdout = sys.stderr = _NullStream()
         try:
-            outcomes = await pipeline.fetch_identities([rml_id])
+            with muted_output():
+                outcomes = await pipeline.fetch_identities([rml_id])
         finally:
-            sys.stdout, sys.stderr = stdout, stderr
             structure.loading = False
         if outcomes.get(rml_id) is not None:
             self.log_event(
@@ -1556,14 +1585,10 @@ class ECHAApp(App):
         return total, rows
 
     async def _echa_page(self, query: str) -> tuple[int, list[dict[str, Any]]]:
-        stdout, stderr = sys.stdout, sys.stderr
-        sys.stdout = sys.stderr = _NullStream()
-        try:
+        with muted_output():
             total, rows = await pipeline.search_echa_substances(
                 query, page=self._page, page_size=ECHA_PAGE_SIZE
             )
-        finally:
-            sys.stdout, sys.stderr = stdout, stderr
         self._page_count = max(1, math.ceil(total / ECHA_PAGE_SIZE))
         return total, rows
 
@@ -1656,9 +1681,7 @@ class ECHAApp(App):
     async def _sync(
         self, identifiers: list[str], scope: str, reporter: Any = None
     ) -> dict[str, Any]:
-        stdout, stderr = sys.stdout, sys.stderr
-        sys.stdout = sys.stderr = _NullStream()
-        try:
+        with muted_output():
             summary = await pipeline.sync_classifications(
                 identifiers,
                 category_sources=REPORT_SOURCES,
@@ -1668,8 +1691,6 @@ class ECHAApp(App):
                 detail_reports=MAX_REPORTS,
                 progress=reporter or TextualReporter(self, scope),
             )
-        finally:
-            sys.stdout, sys.stderr = stdout, stderr
         errors = summary["errors"]
         if errors:
             self.log_event(
@@ -1778,8 +1799,7 @@ class ECHAApp(App):
         self._reload_staged()
 
     def action_import(self, initial_text: str = "") -> None:
-        if self._busy:
-            self.notify("還有抓取工作在進行，請稍候", severity="warning")
+        if self._refuse_if_busy():
             return
         self.query_one("#side-tabs", TabbedContent).active = "tab-staged"
 
@@ -1848,9 +1868,7 @@ class ECHAApp(App):
                 "warning" if problems else "success",
             )
         except Exception as error:
-            message = describe_error(error)
-            self.log_event(f"匯入失敗：{message}", "error")
-            self.notify(message, severity="error", title="匯入失敗")
+            self._report_failure("匯入", error)
         finally:
             panel.stop()
             table.display = count.display = True
@@ -1874,8 +1892,7 @@ class ECHAApp(App):
         yield SystemCommand("記錄", "查看這次執行的訊息與錯誤", self.action_show_log)
 
     def action_update_substances(self) -> None:
-        if self._busy:
-            self.notify("還有抓取工作在進行，請稍候", severity="warning")
+        if self._refuse_if_busy():
             return
         self._run_update()
 
@@ -1889,30 +1906,23 @@ class ECHAApp(App):
         panel.start("更新物質清單")
         self.log_event("開始從 ECHA 更新物質清單…")
         reporter = UpdateReporter(self, panel)
-        stdout, stderr = sys.stdout, sys.stderr
-        sys.stdout = sys.stderr = _NullStream()
         try:
-            before = await asyncio.to_thread(pipeline.substance_count)
-            # Excel 解析與大量寫入是同步的，丟到工作執行緒跑自己的事件迴圈，畫面才不會凍住。
-            after = await asyncio.to_thread(
-                lambda: asyncio.run(pipeline.update_substances(progress=reporter))
-            )
+            with muted_output():
+                before = await asyncio.to_thread(pipeline.substance_count)
+                # Excel 解析與大量寫入是同步的，丟到工作執行緒跑自己的事件迴圈，畫面才不會凍住。
+                after = await asyncio.to_thread(
+                    lambda: asyncio.run(pipeline.update_substances(progress=reporter))
+                )
         except Exception as error:
-            message = describe_error(error)
-            self.log_event(f"更新物質清單失敗：{message}", "error")
-            self.notify(message, severity="error", title="更新物質清單失敗")
+            self._report_failure("更新物質清單", error)
             return
         finally:
-            sys.stdout, sys.stderr = stdout, stderr
             panel.stop()
             table.display = True
             self._set_busy(False)
 
         self._settings["substances_updated_at"] = datetime.now().isoformat(timespec="seconds")
-        try:
-            app_settings.save(self._settings)
-        except OSError as error:
-            self.log_event(f"儲存更新時間失敗：{describe_error(error)}", "error")
+        self._save_settings("儲存更新時間失敗")
         self.log_event(
             f"物質清單已更新：共 {after:,} 筆（新增 {max(after - before, 0):,} 筆）",
             "success",
@@ -1920,8 +1930,7 @@ class ECHAApp(App):
         self._reload_substances()
 
     def action_clear_substances(self) -> None:
-        if self._busy:
-            self.notify("還有抓取工作在進行，請稍候", severity="warning")
+        if self._refuse_if_busy():
             return
         self._run_substance_clear()
 
@@ -1942,18 +1951,13 @@ class ECHAApp(App):
         try:
             summary = await asyncio.to_thread(pipeline.clear_substances)
         except Exception as error:
-            message = describe_error(error)
-            self.log_event(f"清空物質清單失敗：{message}", "error")
-            self.notify(message, severity="error", title="清空失敗")
+            self._report_failure("清空物質清單", error, title="清空失敗")
             return
         finally:
             self._set_busy(False)
 
         self._settings["substances_updated_at"] = None
-        try:
-            app_settings.save(self._settings)
-        except OSError as error:
-            self.log_event(f"儲存設定失敗：{describe_error(error)}", "error")
+        self._save_settings()
         self._auto_fetched.clear()
         self.log_event(
             f"已清空物質清單：刪除 {summary['substances_deleted']:,} 個物質、"
@@ -1969,8 +1973,7 @@ class ECHAApp(App):
     async def _run_export(self) -> None:
         """匯出整份暫存清單（不受篩選影響），用 industry 第一份報告，同舊介面。"""
 
-        if self._busy:
-            self.notify("還有抓取工作在進行，請稍候", severity="warning")
+        if self._refuse_if_busy():
             return
         rml_ids = await asyncio.to_thread(pipeline.staged_rml_ids)
         if not rml_ids:
@@ -1998,9 +2001,7 @@ class ECHAApp(App):
             path = await asyncio.to_thread(pipeline.write_excel, rows, output)
             self.log_event(f"已匯出 {len(rml_ids)} 個物質：{path}", "success")
         except Exception as error:
-            message = describe_error(error)
-            self.log_event(f"匯出失敗：{message}", "error")
-            self.notify(message, severity="error", title="匯出失敗")
+            self._report_failure("匯出", error)
         finally:
             self._set_busy(False)
 
@@ -2046,9 +2047,7 @@ class ECHAApp(App):
         try:
             await self._sync([rml_id], "browse")
         except Exception as error:
-            message = describe_error(error)
-            self.log_event(f"抓取 {rml_id} 失敗：{message}", "error")
-            self.notify(message, severity="error", title="抓取失敗")
+            self._report_failure(f"抓取 {rml_id} ", error, title="抓取失敗")
         finally:
             self._fetching.discard(rml_id)
             self._set_busy(False)
@@ -2061,8 +2060,7 @@ class ECHAApp(App):
     def _run_fetch_one(self) -> None:
         if self._selected_rml_id is None:
             return
-        if self._busy:
-            self.notify("還有抓取工作在進行，請稍候", severity="warning")
+        if self._refuse_if_busy():
             return
         self._fetch_substance(self._selected_rml_id)
 
